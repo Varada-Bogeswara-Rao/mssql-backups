@@ -22,5 +22,25 @@
 | SSMS "connection is broken" | Stale session, no server crash | Disconnected and reconnected |
 
 ## Verification
-- @@VERSION output: (paste here)
-- sys.databases: (paste here)
+
+@@VERSION:
+
+```
+Microsoft SQL Server 2025 (RTM-CU11) (KB5129223) - 17.0.5065.9 (X64)
+	Nov  4 2026 14:59:40
+	Copyright (C) 2025 Microsoft Corporation
+	Enterprise Developer Edition (64-bit) on Linux (Red Hat Enterprise Linux 10.2 (Coughlan)) <X64>
+```
+
+sys.databases (name, state_desc, recovery_model_desc):
+
+```
+master              ONLINE  SIMPLE
+tempdb              ONLINE  SIMPLE
+model               ONLINE  FULL
+msdb                ONLINE  SIMPLE
+LabDB               ONLINE  FULL
+AdventureWorks2022  ONLINE  SIMPLE
+```
+
+SalesOrderDetail row count: 121317
