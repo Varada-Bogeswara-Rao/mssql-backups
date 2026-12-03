@@ -1,0 +1,19 @@
+# SQL Server backup files
+*.bak
+*.trn
+
+# Runtime logs and reports
+logs/*
+reports/*
+!logs/.gitkeep
+!reports/.gitkeep
+
+# Credentials and environment files
+.mssql_creds
+*.env
+.env
+.env.*
+
+# Temporary files
+*.tmp
+*.swp
