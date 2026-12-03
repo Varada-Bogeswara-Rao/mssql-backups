@@ -3,11 +3,15 @@
 
 set -Eeuo pipefail
 
+# Ensure SQL Server tools are available in cron environments
+export PATH="$PATH:/opt/mssql-tools18/bin"
+
 # Locate project and load configuration
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 source "$PROJECT_DIR/config/backup.conf"
+source "$SCRIPT_DIR/common.sh" || exit 1
 
 # Validate configuration
 : "${SQL_SERVER:?SQL_SERVER is not set}"
@@ -57,7 +61,39 @@ LOG_BACKUP_SQL="${LOG_BACKUP//\'/\'\'}"
 DATA_FILE_SQL="${DATA_FILE//\'/\'\'}"
 LOG_DATA_FILE_SQL="${LOG_DATA_FILE//\'/\'\'}"
 
-START_SECONDS="$(date +%s)"
+# Execute one SQL operation and preserve its exit status through tee
+run_sql() {
+    sqlcmd -S "$SQL_SERVER" -U "$SQL_USER" -C -b -Q "$1" 2>&1 | tee -a "$LOG_FILE"
+}
+
+# Stop immediately when an individual operation fails
+run_step() {
+    local STEP_NAME="$1"
+    local SQL_QUERY="$2"
+    local STATUS
+
+    echo
+    echo "STEP: $STEP_NAME" | tee -a "$LOG_FILE"
+
+    if run_sql "$SQL_QUERY"; then
+        echo "STEP RESULT: SUCCESS - $STEP_NAME" | tee -a "$LOG_FILE"
+    else
+        STATUS=$?
+
+        {
+            echo
+            echo "RESULT: FAILED"
+            echo "Failed step: $STEP_NAME"
+            echo "Exit status: $STATUS"
+            echo "Scratch database, if created, retained for investigation."
+            echo "Failed: $(date)"
+        } | tee -a "$LOG_FILE"
+
+        exit "$STATUS"
+    fi
+}
+
+START_SECONDS=$SECONDS
 
 {
     echo "========================================"
@@ -70,16 +106,22 @@ START_SECONDS="$(date +%s)"
     echo "========================================"
 } | tee -a "$LOG_FILE"
 
-SQL_QUERY="
+# Step 1: Ensure no previous scratch database exists
+run_step "Scratch database pre-check" "
 SET NOCOUNT ON;
 
--- Never overwrite an existing scratch database
 IF DB_ID(N'$VERIFY_DB_ESCAPED') IS NOT NULL
 BEGIN
     THROW 50001, 'Scratch database already exists. Aborting restore.', 1;
 END;
 
--- Step 1: Restore full backup and leave database restoring
+PRINT 'Scratch database pre-check passed.';
+"
+
+# Step 2: Restore full backup and leave database in RESTORING state
+RESTORE_START=$SECONDS
+
+run_step "Full backup restore (NORECOVERY)" "
 RESTORE DATABASE [$VERIFY_DB_ESCAPED]
 FROM DISK = N'$FULL_BACKUP_SQL'
 WITH
@@ -88,36 +130,48 @@ WITH
     NORECOVERY,
     CHECKSUM,
     STATS = 10;
+"
 
-PRINT 'Full backup restored with NORECOVERY.';
-
--- Step 2: Apply differential backup
+# Step 3: Apply differential backup and remain in RESTORING state
+run_step "Differential backup restore (NORECOVERY)" "
 RESTORE DATABASE [$VERIFY_DB_ESCAPED]
 FROM DISK = N'$DIFF_BACKUP_SQL'
 WITH
     NORECOVERY,
     CHECKSUM,
     STATS = 10;
+"
 
-PRINT 'Differential backup restored with NORECOVERY.';
-
--- Step 3: Apply transaction-log backup and bring database online
+# Step 4: Apply transaction log and bring database online
+run_step "Transaction-log backup restore (RECOVERY)" "
 RESTORE LOG [$VERIFY_DB_ESCAPED]
 FROM DISK = N'$LOG_BACKUP_SQL'
 WITH
     RECOVERY,
     CHECKSUM,
     STATS = 10;
+"
 
-PRINT 'Transaction-log backup restored with RECOVERY.';
+RESTORE_DURATION=$((SECONDS - RESTORE_START))
 
--- Step 4: Check database integrity
+echo "RESTORE_CHAIN_DURATION_SECONDS=$RESTORE_DURATION" | tee -a "$LOG_FILE"
+
+# Step 5: Run integrity check separately
+CHECKDB_START=$SECONDS
+
+run_step "Database integrity check (DBCC CHECKDB)" "
 DBCC CHECKDB (N'$VERIFY_DB_ESCAPED')
-WITH NO_INFOMSGS, ALL_ERRORMSGS;
+WITH ALL_ERRORMSGS;
+"
 
-PRINT 'DBCC CHECKDB completed.';
+CHECKDB_DURATION=$((SECONDS - CHECKDB_START))
 
--- Step 5: Verify both test markers
+echo "CHECKDB_DURATION_SECONDS=$CHECKDB_DURATION" | tee -a "$LOG_FILE"
+
+# Step 6: Verify both recovery-chain markers
+run_step "Recovery-chain marker validation" "
+SET NOCOUNT ON;
+
 SELECT TestID, Marker, CreatedAt
 FROM [$VERIFY_DB_ESCAPED].dbo.BackupChainTest
 ORDER BY TestID;
@@ -137,8 +191,10 @@ BEGIN
 END;
 
 PRINT 'Both recovery-chain markers were recovered successfully.';
+"
 
--- Step 6: Clean up scratch database after successful validation
+# Step 7: Clean up only after all verification steps pass
+run_step "Scratch database cleanup" "
 ALTER DATABASE [$VERIFY_DB_ESCAPED]
 SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 
@@ -147,33 +203,18 @@ DROP DATABASE [$VERIFY_DB_ESCAPED];
 PRINT 'Scratch database cleanup completed.';
 "
 
-# Execute restore chain and validation
-if sqlcmd -S "$SQL_SERVER" -U "$SQL_USER" -C -b -Q "$SQL_QUERY" 2>&1 | tee -a "$LOG_FILE"; then
+TOTAL_DURATION=$((SECONDS - START_SECONDS))
 
-    END_SECONDS="$(date +%s)"
-    DURATION=$((END_SECONDS - START_SECONDS))
-
-    {
-        echo
-        echo "RESULT: SUCCESS"
-        echo "Full + differential + log restore passed."
-        echo "Both recovery-chain markers were verified."
-        echo "Scratch database cleaned up."
-        echo "Restore test duration: ${DURATION} seconds"
-        echo "Completed: $(date)"
-    } | tee -a "$LOG_FILE"
-
-else
-    STATUS=$?
-
-    {
-        echo
-        echo "RESULT: FAILED"
-        echo "Exit status: $STATUS"
-        echo "Scratch database, if created, has been left for investigation."
-        echo "Failed: $(date)"
-    } | tee -a "$LOG_FILE"
-
-    exit "$STATUS"
-fi
+{
+    echo
+    echo "RESULT: SUCCESS"
+    echo "Full + differential + log restore passed."
+    echo "DBCC CHECKDB passed."
+    echo "Both recovery-chain markers were verified."
+    echo "Scratch database cleaned up."
+    echo "Restore-chain duration: ${RESTORE_DURATION} seconds"
+    echo "CHECKDB duration: ${CHECKDB_DURATION} seconds"
+    echo "Total duration: ${TOTAL_DURATION} seconds"
+    echo "Completed: $(date)"
+} | tee -a "$LOG_FILE"
 

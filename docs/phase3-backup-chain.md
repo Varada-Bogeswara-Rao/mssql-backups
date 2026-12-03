@@ -151,7 +151,7 @@ Pushed successfully to `origin/main`.
 
 - A differential backup depends on its full-backup base.
 - Transaction-log backups are required to preserve and recover changes under FULL recovery.
-- `NORECOVERY` keeps a restored database ready for subsequent backups in the chain.
+- `NORECOVERY` leaves the database in the RESTORING state so subsequent differential or transaction-log backups can be applied.
 - `RECOVERY` brings the database online and ends the restore sequence.
 - `RESTORE VERIFYONLY` checks backup readability but does not replace a real restore test.
 - A successful backup is not sufficient proof of recoverability; a complete restore test is stronger evidence.

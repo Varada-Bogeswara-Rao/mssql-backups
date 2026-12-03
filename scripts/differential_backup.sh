@@ -2,11 +2,15 @@
 
 set -Eeuo pipefail
 
+# Ensure SQL Server tools are available in cron environments
+export PATH="$PATH:/opt/mssql-tools18/bin"
+
 # Locate project and load configuration
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 source "$PROJECT_DIR/config/backup.conf"
+source "$SCRIPT_DIR/common.sh" || exit 1
 
 # Validate required configuration
 : "${SQL_SERVER:?SQL_SERVER is not set}"

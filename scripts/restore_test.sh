@@ -1,18 +1,22 @@
+
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
+
+# Ensure SQL Server tools are available in cron environments
+export PATH="$PATH:/opt/mssql-tools18/bin"
 
 # Locate project and load configuration
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 source "$PROJECT_DIR/config/backup.conf"
+source "$SCRIPT_DIR/common.sh" || exit 1
 
 # Validate configuration
 : "${SQL_SERVER:?SQL_SERVER is not set}"
 : "${SQL_USER:?SQL_USER is not set}"
 : "${DATABASE:?DATABASE is not set}"
-: "${BACKUP_DIR:?BACKUP_DIR is not set}"
 : "${VERIFY_DATABASE:?VERIFY_DATABASE is not set}"
 : "${DATA_DIR:?DATA_DIR is not set}"
 : "${LOG_DIR:?LOG_DIR is not set}"
@@ -30,7 +34,6 @@ if [[ "$BACKUP_FILE" != /* ]]; then
     exit 1
 fi
 
-# Check required command
 if ! command -v sqlcmd >/dev/null 2>&1; then
     echo "ERROR: sqlcmd is not installed or not in PATH."
     exit 1
@@ -51,7 +54,37 @@ BACKUP_FILE_SQL="${BACKUP_FILE//\'/\'\'}"
 DATA_FILE_SQL="${DATA_FILE//\'/\'\'}"
 LOG_DATA_FILE_SQL="${LOG_DATA_FILE//\'/\'\'}"
 
-START_SECONDS="$(date +%s)"
+# SQL execution helper
+run_sql() {
+    sqlcmd -S "$SQL_SERVER" -U "$SQL_USER" -C -b \
+        -Q "$1" 2>&1 | tee -a "$LOG_FILE"
+}
+
+# Run one step and stop immediately if it fails
+run_step() {
+    local STEP_NAME="$1"
+    local SQL_QUERY="$2"
+    local STATUS
+
+    if run_sql "$SQL_QUERY"; then
+        return 0
+    else
+        STATUS=$?
+
+        {
+            echo
+            echo "RESULT: FAILED"
+            echo "Failed step: $STEP_NAME"
+            echo "Exit status: $STATUS"
+            echo "Scratch database, if created, retained for investigation."
+            echo "Failed: $(date)"
+        } | tee -a "$LOG_FILE"
+
+        exit "$STATUS"
+    fi
+}
+
+START_SECONDS=$SECONDS
 
 {
     echo "========================================"
@@ -63,16 +96,22 @@ START_SECONDS="$(date +%s)"
     echo "========================================"
 } | tee -a "$LOG_FILE"
 
-SQL_QUERY="
+# Step 1: Refuse to overwrite an existing scratch database
+run_step "Scratch database pre-check" "
 SET NOCOUNT ON;
 
--- Never overwrite an existing scratch database
 IF DB_ID(N'$VERIFY_DB_ESCAPED') IS NOT NULL
 BEGIN
     THROW 50001, 'Scratch database already exists. Aborting restore.', 1;
 END;
 
--- Restore backup to separate physical files
+PRINT 'Scratch database pre-check passed.';
+"
+
+# Step 2: Restore backup
+R0=$SECONDS
+
+run_step "Database restore" "
 RESTORE DATABASE [$VERIFY_DB_ESCAPED]
 FROM DISK = N'$BACKUP_FILE_SQL'
 WITH
@@ -81,25 +120,34 @@ WITH
     RECOVERY,
     CHECKSUM,
     STATS = 10;
+"
 
-PRINT 'RESTORE DATABASE completed successfully.';
+RESTORE_SECS=$((SECONDS - R0))
 
--- Run database integrity check
+echo "RESTORE_DURATION_SECONDS=$RESTORE_SECS" | tee -a "$LOG_FILE"
+
+# Step 3: Check database integrity
+C0=$SECONDS
+
+run_step "DBCC CHECKDB" "
 DBCC CHECKDB (N'$VERIFY_DB_ESCAPED')
 WITH ALL_ERRORMSGS;
+"
 
-IF @@ERROR <> 0
-BEGIN
-    THROW 50002, 'DBCC CHECKDB reported an error.', 1;
-END;
+CHECKDB_SECS=$((SECONDS - C0))
 
-PRINT 'DBCC CHECKDB completed successfully.';
+echo "CHECKDB_DURATION_SECONDS=$CHECKDB_SECS" | tee -a "$LOG_FILE"
 
--- Validate a known table
+# Step 4: Validate a known table
+run_step "Row count validation" "
+SET NOCOUNT ON;
+
 SELECT COUNT_BIG(*) AS SalesOrderDetailRows
 FROM [$VERIFY_DB_ESCAPED].Sales.SalesOrderDetail;
+"
 
--- Remove scratch database after successful validation
+# Step 5: Clean up scratch database after successful validation
+run_step "Scratch database cleanup" "
 ALTER DATABASE [$VERIFY_DB_ESCAPED]
 SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 
@@ -108,31 +156,16 @@ DROP DATABASE [$VERIFY_DB_ESCAPED];
 PRINT 'Scratch database cleanup completed.';
 "
 
-# Execute restore, integrity check and cleanup
-if sqlcmd -S "$SQL_SERVER" -U "$SQL_USER" -C -b -Q "$SQL_QUERY" 2>&1 | tee -a "$LOG_FILE"; then
+END_SECONDS=$SECONDS
+DURATION=$((END_SECONDS - START_SECONDS))
 
-    END_SECONDS="$(date +%s)"
-    DURATION=$((END_SECONDS - START_SECONDS))
-
-    {
-        echo
-        echo "RESULT: SUCCESS"
-        echo "Restore and integrity verification passed."
-        echo "Scratch database cleaned up."
-        echo "Restore test duration: ${DURATION} seconds"
-        echo "Completed: $(date)"
-    } | tee -a "$LOG_FILE"
-
-else
-    STATUS=$?
-
-    {
-        echo
-        echo "RESULT: FAILED"
-        echo "Exit status: $STATUS"
-        echo "Scratch database, if created, has been left for investigation."
-        echo "Failed: $(date)"
-    } | tee -a "$LOG_FILE"
-
-    exit "$STATUS"
-fi
+{
+    echo
+    echo "RESULT: SUCCESS"
+    echo "Restore and integrity verification passed."
+    echo "Scratch database cleaned up."
+    echo "Restore duration: ${RESTORE_SECS} seconds"
+    echo "CHECKDB duration: ${CHECKDB_SECS} seconds"
+    echo "Total restore test duration: ${DURATION} seconds"
+    echo "Completed: $(date)"
+} | tee -a "$LOG_FILE"
